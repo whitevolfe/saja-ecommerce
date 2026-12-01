@@ -21,8 +21,17 @@ const json = (body: unknown, status = 200) =>
     },
   });
 
+const toNumber = (value: unknown): number => {
+  if (value === null || value === undefined || value === '') {
+    return NaN;
+  }
+
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : NaN;
+};
+
 // --------------------------------------------------
-// WEB3FORMS EMAIL NOTIFICATION
+// WEB3FORMS EMAIL
 // --------------------------------------------------
 
 const sendWeb3Forms = async (
@@ -101,7 +110,6 @@ ${order.delivery_note ? `\nDelivery Note: ${order.delivery_note}` : ''}`;
 
 const sha256 = async (value: string): Promise<string> => {
   const data = new TextEncoder().encode(value);
-
   const hash = await crypto.subtle.digest('SHA-256', data);
 
   return Array.from(new Uint8Array(hash))
@@ -133,14 +141,11 @@ const sendMetaPurchase = async (
   const accessToken = Deno.env.get('META_ACCESS_TOKEN');
 
   if (!pixelId || !accessToken) {
-    console.error(
-      'Meta Purchase skipped: META_PIXEL_ID or META_ACCESS_TOKEN is missing.',
-    );
+    console.error('Meta Purchase skipped: missing Meta configuration.');
     return false;
   }
 
   const apiVersion = Deno.env.get('META_API_VERSION') || 'v25.0';
-
   const eventId = getPurchaseEventId(order);
 
   const email = normalizeEmail(order.customer_email);
@@ -184,28 +189,26 @@ const sendMetaPurchase = async (
     userData.client_user_agent = userAgent;
   }
 
-  const contents = (order.items || []).map((item: any) => ({
+  const items = Array.isArray(order.items) ? order.items : [];
+
+  const contents = items.map((item: any) => ({
     id: String(item.id ?? item.name),
     quantity: Number(item.quantity),
     item_price: Number(item.unitPrice),
   }));
 
-  const contentIds = (order.items || []).map((item: any) =>
-    String(item.id ?? item.name),
-  );
+  const contentIds = items.map((item: any) => String(item.id ?? item.name));
 
   const siteUrl = (
     Deno.env.get('PUBLIC_SITE_URL') || 'https://www.saja.lk'
   ).replace(/\/$/, '');
-
-  const eventSourceUrl = new URL('/payment-result', siteUrl).toString();
 
   const event = {
     event_name: 'Purchase',
     event_time: Math.floor(Date.now() / 1000),
     event_id: eventId,
     action_source: 'website',
-    event_source_url: eventSourceUrl,
+    event_source_url: new URL('/payment-result', siteUrl).toString(),
     user_data: userData,
     custom_data: {
       currency: 'LKR',
@@ -214,7 +217,7 @@ const sendMetaPurchase = async (
       content_type: 'product',
       content_ids: contentIds,
       contents,
-      num_items: (order.items || []).reduce(
+      num_items: items.reduce(
         (total: number, item: any) => total + Number(item.quantity || 0),
         0,
       ),
@@ -254,7 +257,7 @@ const sendMetaPurchase = async (
     return false;
   }
 
-  console.log('Meta Purchase event accepted:', {
+  console.log('Meta Purchase accepted:', {
     eventId,
     orderNumber: order.order_number,
     eventsReceived: result.events_received,
@@ -277,12 +280,16 @@ const attemptMetaPurchase = async (
     return eventId;
   }
 
+  // Never send again if Meta has already accepted the event.
+  if (order.meta_purchase_sent_at) {
+    return eventId;
+  }
+
   const now = new Date().toISOString();
 
   // Recover abandoned claims after 10 minutes.
   const staleTime = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 
-  // Atomic claim prevents simultaneous duplicate events.
   const { data: claim, error: claimError } = await supabase
     .from('orders')
     .update({
@@ -290,6 +297,7 @@ const attemptMetaPurchase = async (
     })
     .eq('id', order.id)
     .eq('payment_status', 'paid')
+    .is('meta_purchase_sent_at', null)
     .or(
       `meta_purchase_claimed_at.is.null,meta_purchase_claimed_at.lt.${staleTime}`,
     )
@@ -302,8 +310,7 @@ const attemptMetaPurchase = async (
   }
 
   if (!claim) {
-    console.log('Meta Purchase already sent or currently processing:', eventId);
-
+    console.log('Meta Purchase already sent or processing:', eventId);
     return eventId;
   }
 
@@ -311,12 +318,25 @@ const attemptMetaPurchase = async (
     const sent = await sendMetaPurchase(order, request);
 
     if (!sent) {
-      throw new Error('Meta Purchase event was not accepted.');
+      throw new Error('Meta Purchase was not accepted.');
+    }
+
+    // Mark as sent only after Meta accepts the event.
+    const { error: sentError } = await supabase
+      .from('orders')
+      .update({
+        meta_purchase_sent_at: new Date().toISOString(),
+      })
+      .eq('id', order.id)
+      .eq('meta_purchase_claimed_at', now);
+
+    if (sentError) {
+      console.error('Failed to mark Meta Purchase as sent:', sentError);
     }
   } catch (error) {
     console.error('Meta Purchase sending failed:', error);
 
-    // Release claim to allow a later retry.
+    // Release claim so a later attempt can retry.
     const { error: releaseError } = await supabase
       .from('orders')
       .update({
@@ -326,11 +346,78 @@ const attemptMetaPurchase = async (
       .eq('meta_purchase_claimed_at', now);
 
     if (releaseError) {
-      console.error('Failed to release Meta Purchase claim:', releaseError);
+      console.error('Failed to release Meta claim:', releaseError);
     }
   }
 
   return eventId;
+};
+
+// --------------------------------------------------
+// MARXPAY RESPONSE EXTRACTION
+// --------------------------------------------------
+
+const extractMarxPayment = (marxResult: any) => {
+  const data = marxResult?.data ?? {};
+
+  const gateway = data?.gatewayResponse ?? {};
+
+  const gatewayCode = String(
+    gateway?.status ??
+      gateway?.response?.gatewayCode ??
+      gateway?.gatewayCode ??
+      data?.gatewayCode ??
+      '',
+  )
+    .trim()
+    .toUpperCase();
+
+  const amountDetails =
+    gateway?.orderInformation?.amountDetails ??
+    gateway?.order?.orderInformation?.amountDetails ??
+    data?.orderInformation?.amountDetails ??
+    {};
+
+  // Prefer an actual captured amount. If the gateway reports
+  // AUTHORIZED, use the explicit authorized amount.
+  const amountCandidates = [
+    gateway?.order?.totalCapturedAmount,
+    gateway?.order?.capturedAmount,
+    gateway?.totalCapturedAmount,
+    amountDetails?.capturedAmount,
+    amountDetails?.authorizedAmount,
+    amountDetails?.totalAmount,
+    data?.order?.amount,
+  ];
+
+  let verifiedAmount = NaN;
+
+  for (const candidate of amountCandidates) {
+    const parsed = toNumber(candidate);
+
+    if (Number.isFinite(parsed)) {
+      verifiedAmount = parsed;
+      break;
+    }
+  }
+
+  const responseTrId = String(data?.trId ?? data?.order?.trId ?? '').trim();
+
+  const responseRID = String(
+    data?.merchantRID ?? data?.order?.merchantRID ?? '',
+  ).trim();
+
+  const summaryResult = String(data?.summaryResult ?? '')
+    .trim()
+    .toUpperCase();
+
+  return {
+    gatewayCode,
+    summaryResult,
+    verifiedAmount,
+    responseTrId,
+    responseRID,
+  };
 };
 
 // --------------------------------------------------
@@ -351,7 +438,6 @@ Deno.serve(async (request) => {
   try {
     const body = await request.json();
 
-    // MarxPay transaction IDs can be UUID strings.
     const trId = String(body?.trId ?? '').trim();
     const merchantRID = String(body?.merchantRID ?? '').trim();
 
@@ -359,7 +445,7 @@ Deno.serve(async (request) => {
       return json({ error: 'Invalid payment references.' }, 400);
     }
 
-    // Find order using merchant reference.
+    // Find existing order using merchant reference.
     const { data: order, error: orderError } = await supabase
       .from('orders')
       .select('*')
@@ -374,7 +460,6 @@ Deno.serve(async (request) => {
       return json({ error: 'Payment order could not be found.' }, 404);
     }
 
-    // Compare transaction IDs as strings.
     const storedTrId = String(order.marx_transaction_id ?? '').trim();
 
     if (!storedTrId || storedTrId !== trId) {
@@ -387,8 +472,7 @@ Deno.serve(async (request) => {
       );
     }
 
-    // Already paid: retry Meta only if its previous
-    // event claim has been released.
+    // Already paid: do not verify or update payment again.
     if (order.payment_status === 'paid') {
       const eventId = await attemptMetaPurchase(order, request);
 
@@ -396,7 +480,7 @@ Deno.serve(async (request) => {
         success: true,
         paid: true,
         orderNumber: order.order_number,
-        orderId: String(order.order_number),
+        orderId: String(order.id),
         value: Number(order.total_amount),
         eventId,
         message: 'Payment already verified.',
@@ -405,9 +489,10 @@ Deno.serve(async (request) => {
 
     const marxApiKey = Deno.env.get('MARX_API_KEY');
 
+    // Production endpoint fallback.
     const marxBaseUrl = (
       Deno.env.get('MARX_BASE_URL') ||
-      'https://payment.api.dev.marxpos.com/api/v4/ipg/orders'
+      'https://payment.v4.api.marx.lk/api/v4/ipg/orders'
     ).replace(/\/$/, '');
 
     if (!marxApiKey) {
@@ -431,62 +516,63 @@ Deno.serve(async (request) => {
 
     if (!marxResponse.ok) {
       console.error('MarxPay verification HTTP error:', {
-        status: marxResponse.status,
-        response: marxResult,
+        httpStatus: marxResponse.status,
+        responseStatus: marxResult?.status,
+        responseMessage: marxResult?.message,
       });
 
       return json(
         {
+          success: false,
+          paid: false,
+          orderNumber: order.order_number,
           error:
-            'Unable to verify payment with the gateway. Please try again or contact support.',
+            'Unable to verify payment with MarxPay. Please contact support if you were charged.',
         },
         502,
       );
     }
 
-    const data = marxResult?.data;
-
-    const gatewayCode = String(
-      data?.gatewayResponse?.response?.gatewayCode ?? '',
-    );
-
-    const summaryResult = String(data?.summaryResult ?? '');
-
-    const capturedAmount = Number(
-      data?.gatewayResponse?.order?.totalCapturedAmount ??
-        data?.gatewayResponse?.order?.amount ??
-        NaN,
-    );
-
-    const responseTrId = String(data?.trId ?? '').trim();
-
-    const responseRID = String(data?.merchantRID ?? '').trim();
+    const {
+      gatewayCode,
+      summaryResult,
+      verifiedAmount,
+      responseTrId,
+      responseRID,
+    } = extractMarxPayment(marxResult);
 
     const approvedGatewayCodes = new Set([
+      'AUTHORIZED',
       'APPROVED',
       'APPROVED_AUTO',
       'APPROVED_PENDING_SETTLEMENT',
     ]);
 
-    // Validate payment status, references and amount.
+    const expectedAmount = Number(order.total_amount);
+
+    const amountMatches =
+      Number.isFinite(verifiedAmount) &&
+      Number.isFinite(expectedAmount) &&
+      Math.round(verifiedAmount * 100) === Math.round(expectedAmount * 100);
+
     const paid =
-      marxResult?.status === 0 &&
+      Number(marxResult?.status) === 0 &&
       summaryResult === 'SUCCESS' &&
       approvedGatewayCodes.has(gatewayCode) &&
       responseTrId === trId &&
       responseRID === merchantRID &&
-      Number.isFinite(capturedAmount) &&
-      Math.round(capturedAmount * 100) ===
-        Math.round(Number(order.total_amount) * 100);
+      amountMatches;
 
     if (!paid) {
-      console.error('MarxPay payment not approved:', {
+      console.error('MarxPay payment verification failed:', {
         gatewayCode,
         summaryResult,
         responseTrIdMatches: responseTrId === trId,
         responseRIDMatches: responseRID === merchantRID,
-        capturedAmount,
-        expectedAmount: Number(order.total_amount),
+        verifiedAmount,
+        expectedAmount,
+        amountMatches,
+        gatewayHttpStatus: marxResponse.status,
       });
 
       await supabase
@@ -503,12 +589,12 @@ Deno.serve(async (request) => {
         paid: false,
         orderNumber: order.order_number,
         message: gatewayCode
-          ? `Payment was not verified (${gatewayCode}).`
+          ? `Payment was not verified (${gatewayCode}). Please contact support if you were charged.`
           : 'Payment could not be verified. Please contact support if you were charged.',
       });
     }
 
-    // Mark paid only after server-side verification.
+    // Mark paid only after the separate MarxPay verification succeeds.
     const { data: updatedOrder, error: updateError } = await supabase
       .from('orders')
       .update({
@@ -526,7 +612,7 @@ Deno.serve(async (request) => {
       throw updateError;
     }
 
-    // Handle another simultaneous request.
+    // Handle a simultaneous verification request.
     let paidOrder = updatedOrder;
 
     if (!paidOrder) {
@@ -541,18 +627,16 @@ Deno.serve(async (request) => {
       }
 
       if (!latestOrder || latestOrder.payment_status !== 'paid') {
-        throw new Error('Unable to confirm the final paid order status.');
+        throw new Error('Unable to confirm final paid order status.');
       }
 
       paidOrder = latestOrder;
     }
 
-    // Meta Purchase after verified payment.
-    // Meta failure must never undo the payment.
+    // Meta Purchase after successful payment verification.
     const eventId = await attemptMetaPurchase(paidOrder, request);
 
-    // Send email only for the request that changed
-    // the order from pending to paid.
+    // Email only for the request that changed pending -> paid.
     if (updatedOrder && !order.email_sent_at) {
       try {
         await sendWeb3Forms(
@@ -581,7 +665,7 @@ Deno.serve(async (request) => {
       success: true,
       paid: true,
       orderNumber: order.order_number,
-      orderId: String(order.order_number),
+      orderId: String(order.id),
       value: Number(order.total_amount),
       eventId,
       message: 'Payment verified successfully.',
@@ -591,6 +675,8 @@ Deno.serve(async (request) => {
 
     return json(
       {
+        success: false,
+        paid: false,
         error:
           error instanceof Error ? error.message : 'Unable to verify payment.',
       },
