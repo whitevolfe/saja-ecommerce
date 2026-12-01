@@ -38,6 +38,10 @@ const normalizeMetaValue = (value: unknown) =>
     .toLowerCase()
     .replace(/\s+/g, ' ');
 
+// --------------------------------------------------
+// WEB3FORMS EMAIL NOTIFICATION
+// --------------------------------------------------
+
 const sendWeb3Forms = async (
   subject: string,
   message: string,
@@ -50,6 +54,7 @@ const sendWeb3Forms = async (
   }
 
   const body = new FormData();
+
   body.append('access_key', accessKey);
   body.append('subject', subject);
   body.append('from_name', 'SAJ Associates Website');
@@ -68,6 +73,10 @@ const sendWeb3Forms = async (
     throw new Error(result?.message || 'Web3Forms email notification failed.');
   }
 };
+
+// --------------------------------------------------
+// ORDER EMAIL FORMAT
+// --------------------------------------------------
 
 const formatOrderMessage = (order: any) => {
   const itemLines = (order.items || [])
@@ -114,23 +123,41 @@ const sendCodMetaPurchase = async (
   request: Request,
   order: any,
   eventId: string,
-) => {
+): Promise<void> => {
   const pixelId = Deno.env.get('META_PIXEL_ID');
   const accessToken = Deno.env.get('META_ACCESS_TOKEN');
 
   if (!pixelId || !accessToken) {
-    console.warn('Meta Purchase credentials are missing.');
+    console.warn('COD Meta Purchase credentials are missing.');
     return;
   }
 
-  // Atomic claim prevents concurrent duplicate server events.
+  if (
+    order.payment_method !== 'cod' ||
+    order.payment_status !== 'cod_pending' ||
+    order.meta_purchase_sent_at
+  ) {
+    return;
+  }
+
+  const now = new Date().toISOString();
+
+  // Recover abandoned claims after 10 minutes.
+  const staleTime = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+
+  // Atomic claim: only one request can process this COD event.
   const { data: claimedOrder, error: claimError } = await supabase
     .from('orders')
     .update({
-      meta_purchase_claimed_at: new Date().toISOString(),
+      meta_purchase_claimed_at: now,
     })
     .eq('id', order.id)
-    .is('meta_purchase_claimed_at', null)
+    .eq('payment_method', 'cod')
+    .eq('payment_status', 'cod_pending')
+    .is('meta_purchase_sent_at', null)
+    .or(
+      `meta_purchase_claimed_at.is.null,meta_purchase_claimed_at.lt.${staleTime}`,
+    )
     .select('id')
     .maybeSingle();
 
@@ -140,7 +167,10 @@ const sendCodMetaPurchase = async (
   }
 
   if (!claimedOrder) {
-    console.log('COD Meta Purchase already claimed:', eventId);
+    console.log(
+      'COD Meta Purchase already sent or currently processing:',
+      eventId,
+    );
     return;
   }
 
@@ -239,16 +269,43 @@ const sendCodMetaPurchase = async (
       eventId,
       eventsReceived: result.events_received,
     });
+
+    // Permanently mark successful Meta submission.
+    const { data: markedOrder, error: markError } = await supabase
+      .from('orders')
+      .update({
+        meta_purchase_sent_at: new Date().toISOString(),
+      })
+      .eq('id', order.id)
+      .eq('meta_purchase_claimed_at', now)
+      .is('meta_purchase_sent_at', null)
+      .select('id')
+      .maybeSingle();
+
+    if (markError || !markedOrder) {
+      console.error(
+        'Meta accepted COD Purchase, but success marker could not be saved:',
+        markError,
+      );
+    } else {
+      console.log('COD Meta Purchase permanently marked:', eventId);
+    }
   } catch (error) {
-    // Release claim so a later safe retry is possible.
-    await supabase
+    console.error('COD Meta Purchase failed:', error);
+
+    // Release claim to allow a later retry.
+    const { error: releaseError } = await supabase
       .from('orders')
       .update({
         meta_purchase_claimed_at: null,
       })
-      .eq('id', order.id);
+      .eq('id', order.id)
+      .eq('meta_purchase_claimed_at', now)
+      .is('meta_purchase_sent_at', null);
 
-    console.error('COD Meta Purchase failed:', error);
+    if (releaseError) {
+      console.error('Failed to release COD Meta Purchase claim:', releaseError);
+    }
   }
 };
 
@@ -273,18 +330,8 @@ Deno.serve(async (request) => {
     const customer = body?.customer || {};
     const rawItems = Array.isArray(body?.items) ? body.items : [];
 
-    const shippingCost = Number(body?.shippingCost ?? 400);
-
     if (!rawItems.length || rawItems.length > 30) {
       return json({ error: 'Your cart is empty or too large.' }, 400);
-    }
-
-    if (
-      !Number.isFinite(shippingCost) ||
-      shippingCost < 0 ||
-      shippingCost > 10000
-    ) {
-      return json({ error: 'Invalid delivery fee.' }, 400);
     }
 
     const firstName = clean(customer.firstName, 80);
@@ -293,7 +340,10 @@ Deno.serve(async (request) => {
     const phone = clean(customer.phone, 40);
     const address = clean(customer.address, 500);
     const city = clean(customer.city, 100);
+
+    // Customer district is used for the delivery calculation.
     const province = clean(customer.district || customer.province, 100);
+
     const postalCode = clean(customer.postalCode, 30);
     const deliveryNote = clean(customer.deliveryNote, 500);
 
@@ -323,7 +373,26 @@ Deno.serve(async (request) => {
       return json({ error: 'Please enter a valid 5-digit postal code.' }, 400);
     }
 
-    // Validate quantities and product IDs.
+    // --------------------------------------------------
+    // SERVER-SIDE DELIVERY FEE
+    // Never trust browser-submitted shippingCost.
+    // --------------------------------------------------
+
+    const normalizedDistrict = province
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const shippingCost =
+      normalizedDistrict === 'colombo' ||
+      normalizedDistrict === 'colombo district'
+        ? 400
+        : 500;
+
+    // --------------------------------------------------
+    // VALIDATE CART
+    // --------------------------------------------------
+
     const normalizedItems = rawItems.map((item: any) => ({
       id: clean(item?.id, 100),
       quantity: Math.floor(Number(item?.quantity)),
@@ -343,7 +412,7 @@ Deno.serve(async (request) => {
 
     const ids = [...new Set(normalizedItems.map((item: any) => item.id))];
 
-    // Always obtain prices from Supabase, not browser values.
+    // Always obtain prices from Supabase.
     const { data: products, error: productsError } = await supabase
       .from('products')
       .select('id,name,price,active')
@@ -363,6 +432,10 @@ Deno.serve(async (request) => {
     const orderItems = normalizedItems.map((item: any) => {
       const product: any = productMap.get(item.id);
       const unitPrice = Number(product.price);
+
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        throw new Error(`Invalid database price for product ${item.id}.`);
+      }
 
       return {
         id: product.id,
@@ -389,6 +462,10 @@ Deno.serve(async (request) => {
     const customerName = `${firstName} ${lastName}`;
 
     const initialStatus = paymentMethod === 'cod' ? 'cod_pending' : 'pending';
+
+    // --------------------------------------------------
+    // INSERT ORDER
+    // --------------------------------------------------
 
     const { data: insertedOrder, error: insertError } = await supabase
       .from('orders')
@@ -439,8 +516,7 @@ Deno.serve(async (request) => {
 
       const eventId = `saj_purchase_${insertedOrder.id}`;
 
-      // Server Purchase event.
-      // Failure must not invalidate the COD order.
+      // Meta Purchase failure never invalidates a COD order.
       await sendCodMetaPurchase(request, insertedOrder, eventId);
 
       return json({
@@ -459,14 +535,17 @@ Deno.serve(async (request) => {
 
     const marxApiKey = Deno.env.get('MARX_API_KEY');
 
+    // PRODUCTION MARXPAY ENDPOINT
     const marxBaseUrl = (
       Deno.env.get('MARX_BASE_URL') ||
-      'https://payment.api.dev.marxpos.com/api/v4/ipg/orders'
+      'https://payment.v4.api.marx.lk/api/v4/ipg/orders'
     ).replace(/\/$/, '');
 
-    const siteUrl = (Deno.env.get('PUBLIC_SITE_URL') || '').replace(/\/$/, '');
+    const siteUrl = (
+      Deno.env.get('PUBLIC_SITE_URL') || 'https://www.saja.lk'
+    ).replace(/\/$/, '');
 
-    if (!marxApiKey || !siteUrl) {
+    if (!marxApiKey) {
       await supabase
         .from('orders')
         .update({ payment_status: 'failed' })
@@ -475,7 +554,10 @@ Deno.serve(async (request) => {
       return json({ error: 'Online payment is not configured yet.' }, 500);
     }
 
-    // Normalize Sri Lankan mobile number.
+    // --------------------------------------------------
+    // NORMALIZE SRI LANKAN MOBILE NUMBER
+    // --------------------------------------------------
+
     const mobileInput = phone.replace(/[\s()-]/g, '');
 
     let customerMobile: string;
@@ -501,6 +583,10 @@ Deno.serve(async (request) => {
         400,
       );
     }
+
+    // --------------------------------------------------
+    // MARXPAY CREATE PAYMENT REQUEST
+    // --------------------------------------------------
 
     const marxPayload = {
       merchantRID,
