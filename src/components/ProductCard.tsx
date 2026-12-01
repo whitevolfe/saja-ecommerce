@@ -15,6 +15,7 @@ const outOfStockCategories = [
   'LIQUID SOAP',
   'FACECREAMS',
   'DOGGY PRODUCTS',
+  'MASSAGE OILS',
 ];
 
 const ProductCard = ({ product }: ProductCardProps) => {
