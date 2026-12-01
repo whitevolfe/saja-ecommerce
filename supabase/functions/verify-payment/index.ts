@@ -1,3 +1,4 @@
+
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -280,14 +281,11 @@ const attemptMetaPurchase = async (
     return eventId;
   }
 
-  // Never send again if Meta has already accepted the event.
   if (order.meta_purchase_sent_at) {
     return eventId;
   }
 
   const now = new Date().toISOString();
-
-  // Recover abandoned claims after 10 minutes.
   const staleTime = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 
   const { data: claim, error: claimError } = await supabase
@@ -321,7 +319,6 @@ const attemptMetaPurchase = async (
       throw new Error('Meta Purchase was not accepted.');
     }
 
-    // Mark as sent only after Meta accepts the event.
     const { error: sentError } = await supabase
       .from('orders')
       .update({
@@ -336,7 +333,6 @@ const attemptMetaPurchase = async (
   } catch (error) {
     console.error('Meta Purchase sending failed:', error);
 
-    // Release claim so a later attempt can retry.
     const { error: releaseError } = await supabase
       .from('orders')
       .update({
@@ -359,7 +355,6 @@ const attemptMetaPurchase = async (
 
 const extractMarxPayment = (marxResult: any) => {
   const data = marxResult?.data ?? {};
-
   const gateway = data?.gatewayResponse ?? {};
 
   const gatewayCode = String(
@@ -378,8 +373,6 @@ const extractMarxPayment = (marxResult: any) => {
     data?.orderInformation?.amountDetails ??
     {};
 
-  // Prefer an actual captured amount. If the gateway reports
-  // AUTHORIZED, use the explicit authorized amount.
   const amountCandidates = [
     gateway?.order?.totalCapturedAmount,
     gateway?.order?.capturedAmount,
@@ -445,7 +438,6 @@ Deno.serve(async (request) => {
       return json({ error: 'Invalid payment references.' }, 400);
     }
 
-    // Find existing order using merchant reference.
     const { data: order, error: orderError } = await supabase
       .from('orders')
       .select('*')
@@ -472,7 +464,6 @@ Deno.serve(async (request) => {
       );
     }
 
-    // Already paid: do not verify or update payment again.
     if (order.payment_status === 'paid') {
       const eventId = await attemptMetaPurchase(order, request);
 
@@ -489,7 +480,6 @@ Deno.serve(async (request) => {
 
     const marxApiKey = Deno.env.get('MARX_API_KEY');
 
-    // Production endpoint fallback.
     const marxBaseUrl = (
       Deno.env.get('MARX_BASE_URL') ||
       'https://payment.v4.api.marx.lk/api/v4/ipg/orders'
@@ -499,7 +489,6 @@ Deno.serve(async (request) => {
       return json({ error: 'Payment gateway is not configured.' }, 500);
     }
 
-    // Verify directly with MarxPay.
     const marxResponse = await fetch(
       `${marxBaseUrl}/${encodeURIComponent(trId)}`,
       {
@@ -513,6 +502,13 @@ Deno.serve(async (request) => {
     );
 
     const marxResult = await marxResponse.json().catch(() => ({}));
+
+    // IMPORTANT: Log the complete raw MarxPay verification response.
+    // Use this to identify the actual gateway status field.
+    console.log(
+      'MARXPAY VERIFICATION RESPONSE:',
+      JSON.stringify(marxResult, null, 2),
+    );
 
     if (!marxResponse.ok) {
       console.error('MarxPay verification HTTP error:', {
@@ -594,7 +590,6 @@ Deno.serve(async (request) => {
       });
     }
 
-    // Mark paid only after the separate MarxPay verification succeeds.
     const { data: updatedOrder, error: updateError } = await supabase
       .from('orders')
       .update({
@@ -612,7 +607,6 @@ Deno.serve(async (request) => {
       throw updateError;
     }
 
-    // Handle a simultaneous verification request.
     let paidOrder = updatedOrder;
 
     if (!paidOrder) {
@@ -633,10 +627,8 @@ Deno.serve(async (request) => {
       paidOrder = latestOrder;
     }
 
-    // Meta Purchase after successful payment verification.
     const eventId = await attemptMetaPurchase(paidOrder, request);
 
-    // Email only for the request that changed pending -> paid.
     if (updatedOrder && !order.email_sent_at) {
       try {
         await sendWeb3Forms(
