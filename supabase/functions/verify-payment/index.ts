@@ -1,4 +1,3 @@
-
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -357,11 +356,13 @@ const extractMarxPayment = (marxResult: any) => {
   const data = marxResult?.data ?? {};
   const gateway = data?.gatewayResponse ?? {};
 
+  // FIX: MarxPay successful status is data.order.status = SUCCESS.
   const gatewayCode = String(
     gateway?.status ??
       gateway?.response?.gatewayCode ??
       gateway?.gatewayCode ??
       data?.gatewayCode ??
+      data?.order?.status ??
       '',
   )
     .trim()
@@ -503,8 +504,6 @@ Deno.serve(async (request) => {
 
     const marxResult = await marxResponse.json().catch(() => ({}));
 
-    // IMPORTANT: Log the complete raw MarxPay verification response.
-    // Use this to identify the actual gateway status field.
     console.log(
       'MARXPAY VERIFICATION RESPONSE:',
       JSON.stringify(marxResult, null, 2),
@@ -537,7 +536,10 @@ Deno.serve(async (request) => {
       responseRID,
     } = extractMarxPayment(marxResult);
 
+    // FIX: Include SUCCESS because MarxPay returns
+    // data.order.status = SUCCESS for this completed payment.
     const approvedGatewayCodes = new Set([
+      'SUCCESS',
       'AUTHORIZED',
       'APPROVED',
       'APPROVED_AUTO',
