@@ -12,3 +12,10 @@ Allow: /
 
 User-agent: *
 Allow: /
+
+
+User-agent: *
+Allow: /
+
+Sitemap: https://www.saja.lk/sitemap.xml
+

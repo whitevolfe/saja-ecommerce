@@ -1,0 +1,74 @@
+
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+
+  <!-- Main Pages -->
+  <url>
+    <loc>https://www.saja.lk/</loc>
+    <priority>1.0</priority>
+  </url>
+
+  <url>
+    <loc>https://www.saja.lk/products</loc>
+    <priority>0.9</priority>
+  </url>
+
+  <url>
+    <loc>https://www.saja.lk/about</loc>
+    <priority>0.7</priority>
+  </url>
+
+  <url>
+    <loc>https://www.saja.lk/contact</loc>
+    <priority>0.7</priority>
+  </url>
+
+  <url>
+    <loc>https://www.saja.lk/publicity</loc>
+    <priority>0.6</priority>
+  </url>
+
+  <url>
+    <loc>https://www.saja.lk/other-brands</loc>
+    <priority>0.6</priority>
+  </url>
+
+  <!-- Product Pages: Hair Care -->
+  <url><loc>https://www.saja.lk/product/e1</loc></url>
+  <url><loc>https://www.saja.lk/product/e2</loc></url>
+  <url><loc>https://www.saja.lk/product/e3</loc></url>
+  <url><loc>https://www.saja.lk/product/e4</loc></url>
+  <url><loc>https://www.saja.lk/product/e5</loc></url>
+  <url><loc>https://www.saja.lk/product/e6</loc></url>
+
+  <!-- Face Creams and Other Products -->
+  <url><loc>https://www.saja.lk/product/c1</loc></url>
+  <url><loc>https://www.saja.lk/product/c2</loc></url>
+  <url><loc>https://www.saja.lk/product/c3</loc></url>
+  <url><loc>https://www.saja.lk/product/c4</loc></url>
+  <url><loc>https://www.saja.lk/product/c6</loc></url>
+  <url><loc>https://www.saja.lk/product/c7</loc></url>
+  <url><loc>https://www.saja.lk/product/c8</loc></url>
+  <url><loc>https://www.saja.lk/product/c9</loc></url>
+  <url><loc>https://www.saja.lk/product/c10</loc></url>
+  <url><loc>https://www.saja.lk/product/c11</loc></url>
+
+  <!-- Soap Products -->
+  <url><loc>https://www.saja.lk/product/s2</loc></url>
+  <url><loc>https://www.saja.lk/product/s3</loc></url>
+  <url><loc>https://www.saja.lk/product/s4</loc></url>
+  <url><loc>https://www.saja.lk/product/s5</loc></url>
+  <url><loc>https://www.saja.lk/product/s6</loc></url>
+  <url><loc>https://www.saja.lk/product/s7</loc></url>
+  <url><loc>https://www.saja.lk/product/s8</loc></url>
+  <url><loc>https://www.saja.lk/product/s9</loc></url>
+  <url><loc>https://www.saja.lk/product/s10</loc></url>
+  <url><loc>https://www.saja.lk/product/s11</loc></url>
+  <url><loc>https://www.saja.lk/product/s12</loc></url>
+  <url><loc>https://www.saja.lk/product/s13</loc></url>
+
+  <!-- Massage Oils -->
+  <url><loc>https://www.saja.lk/product/m1</loc></url>
+  <url><loc>https://www.saja.lk/product/m2</loc></url>
+
+</urlset>
